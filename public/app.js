@@ -1199,23 +1199,38 @@ const FOTO_SCHEMA = {
       required: ['nama', 'gram', 'kata_kunci', 'energi', 'protein', 'lemak', 'kh'] } },
     catatan: { type: 'STRING' } }, required: ['items'] };
 
-async function gemAnalyze(b64) {
+async function gemAnalyze(b64, onStep) {
   const key = gemKey(); if (!key) throw Object.assign(new Error('Belum ada API key.'), { nokey: true });
   let models = LS.get('gemmodels', null);
   if (!models || !models.length) { models = await gemModels(key); LS.set('gemmodels', models); }
   let last;
   for (const m of models) {
-    const r = await fetch(`${GEM}/models/${m}:generateContent`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-      body: JSON.stringify({ contents: [{ parts: [{ inline_data: { mime_type: 'image/jpeg', data: b64 } }, { text: FOTO_PROMPT }] }],
-        generationConfig: { responseMimeType: 'application/json', responseSchema: FOTO_SCHEMA, temperature: 0.2 } })
-    });
+    if (onStep) onStep(m);
+    // Model Flash baru "berpikir" dulu sebelum menjawab (bisa 10–30 detik). Untuk mengenali
+    // makanan itu tidak perlu, jadi dimatikan/dikecilkan. Kalau model menolak opsinya, ulangi tanpa opsi.
+    const think = /gemini-2\.5/.test(m) ? { thinkingBudget: 0 } : /gemini-[3-9]/.test(m) ? { thinkingLevel: 'low' } : null;
+    const call = tc => {
+      const ac = new AbortController(), t = setTimeout(() => ac.abort(), 45000);
+      const gc = { responseMimeType: 'application/json', responseSchema: FOTO_SCHEMA, temperature: 0.2 };
+      if (tc) gc.thinkingConfig = tc;
+      return fetch(`${GEM}/models/${m}:generateContent`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }, signal: ac.signal,
+        body: JSON.stringify({ contents: [{ parts: [{ inline_data: { mime_type: 'image/jpeg', data: b64 } }, { text: FOTO_PROMPT }] }], generationConfig: gc })
+      }).finally(() => clearTimeout(t));
+    };
+    let r;
+    try {
+      r = await call(think);
+      if (r.status === 400 && think) { const e = await gemErr(r.clone()); if (/think/i.test(e.message)) r = await call(null); }
+    } catch (e) { last = new Error('Gemini terlalu lama menjawab. Coba lagi, atau pakai foto yang lebih kecil.'); continue; }
     if (!r.ok) {
       last = await gemErr(r);
       if (last.fatal) throw last;
       if (r.status === 404) { LS.set('gemmodels', null); }
       continue; // coba model berikutnya (kuota per model terpisah)
     }
+    // Model yang berhasil dipakai lebih dulu lain kali (tidak membuang waktu di model yang kuotanya habis).
+    if (models[0] !== m) LS.set('gemmodels', [m].concat(models.filter(x => x !== m)));
     const j = await r.json();
     const txt = ((j.candidates || [])[0]?.content?.parts || []).map(p => p.text || '').join('').replace(/^```(json)?|```$/g, '').trim();
     if (!txt) throw new Error('Gemini tidak memberi jawaban (mungkin foto diblokir filter keamanan). Coba foto lain.');
@@ -1285,15 +1300,19 @@ function pickPhoto() {
 async function runPhoto(file) {
   let img;
   try { img = await resizeImage(file); } catch (e) { toast(e.message); return; }
-  openSheet(`<h2>📷 Menganalisis foto…</h2><img src="${img.url}" alt="" class="foto-prev"><div class="empty"><span class="spin"></span> Gemini sedang mengenali makanan. Biasanya 5–15 detik.</div>`);
-  let res;
-  try { res = await gemAnalyze(img.b64); }
+  const sh = openSheet(`<h2>📷 Menganalisis foto…</h2><img src="${img.url}" alt="" class="foto-prev"><div class="empty"><span class="spin"></span> Gemini sedang mengenali makanan. Biasanya 5–15 detik. <b id="fa-t">0</b> dtk<br><small class="muted" id="fa-m"></small></div>`);
+  const t0 = Date.now(), tick = setInterval(() => { const e = $('#fa-t', sh); if (e) e.textContent = Math.round((Date.now() - t0) / 1000); }, 1000);
+  let res, n = 0;
+  try { res = await gemAnalyze(img.b64, m => { const e = $('#fa-m', sh); if (e) e.textContent = (n++ ? 'Model sebelumnya sibuk/kuota habis, mencoba ' : 'Model: ') + m; }); }
   catch (e) {
+    clearInterval(tick);
     if (e.nokey || e.fatal) { closeSheet(); toast(e.message, 5000); if (e.fatal) openKeySheet(); return; }
     openSheet(`<h2>Foto belum bisa dianalisis</h2><img src="${img.url}" alt="" class="foto-prev"><div class="note">${esc(e.message)}</div>
       <div class="row"><button class="btn grow" data-act="close">Tutup</button></div>`, ev => { if (ev.target.closest('[data-act=close]')) closeSheet(); });
     return;
   }
+  clearInterval(tick);
+  if (!$('#fa-t')) return; // panel sudah ditutup pengguna
   showPhotoResult(img, res);
 }
 
