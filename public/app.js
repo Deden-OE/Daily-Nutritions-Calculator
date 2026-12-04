@@ -1108,12 +1108,24 @@ async function checkUpdate(manual) {
 
 async function loadDB(ver) {
   const [fr, ar] = await Promise.all([fetch('data/foods.json?v=' + ver), fetch('data/akg.json?v=' + ver)]);
-  const fd = await fr.json(); AKG = await ar.json();
+  const fd = await fr.json(); applyDB(fd, await ar.json(), ver);
+  // Dapat salinan lama dari cache (mis. jaringan lambat): coba lagi sebentar lagi.
+  if (ver && ver !== 'x' && fd.version && fd.version !== ver && !loadDB.retry) { loadDB.retry = 1; setTimeout(() => { loadDB.retry = 0; checkUpdate(false); }, 20000); }
+}
+function applyDB(fd, akg, ver) {
+  AKG = akg;
   NUTR = fd.nutrients; NK = NUTR.map(n => n.key); NMAP = Object.fromEntries(NUTR.map(n => [n.key, n]));
   BASE = fd.foods; DBV = fd.version || ver; LS.set('dbv', DBV);
   indexFoods();
-  // Dapat salinan lama dari cache (mis. jaringan lambat): coba lagi sebentar lagi.
-  if (ver && ver !== 'x' && fd.version && fd.version !== ver && !loadDB.retry) { loadDB.retry = 1; setTimeout(() => { loadDB.retry = 0; checkUpdate(false); }, 20000); }
+}
+/* Buka langsung dari database yang sudah tersimpan di HP (tanpa menunggu internet). */
+async function loadCachedDB() {
+  if (!('caches' in window)) return false;
+  const u = p => new URL(p, location.href).href;
+  const [f, a] = await Promise.all([caches.match(u('data/foods.json')), caches.match(u('data/akg.json'))]);
+  if (!f || !a) return false;
+  applyDB(await f.json(), await a.json(), LS.get('dbv', 'x'));
+  return true;
 }
 
 /* ---------- Mulai ---------- */
@@ -1122,9 +1134,14 @@ $$('.tabs button').forEach(b => b.addEventListener('click', () => switchTab(b.da
 async function start() {
   $('#view-hari').innerHTML = '<div class="empty">Memuat database…</div>';
   let ver = LS.get('dbv', '');
-  try { const r = await fetch('data/version.json', { cache: 'no-store' }); ver = (await r.json()).version || ver; } catch (e) { /* offline: pakai cache */ }
-  try { await loadDB(ver || 'x'); }
-  catch (e) { $('#view-hari').innerHTML = '<div class="empty">Database gagal dimuat. Periksa koneksi lalu muat ulang halaman.</div>'; return; }
+  let cached = false;
+  try { cached = await loadCachedDB(); } catch (e) { cached = false; }
+  if (cached) setTimeout(() => checkUpdate(false), 500); // periksa versi baru di latar
+  else {
+    try { const r = await fetch('data/version.json', { cache: 'no-store' }); ver = (await r.json()).version || ver; } catch (e) { /* offline: pakai cache */ }
+    try { await loadDB(ver || 'x'); }
+    catch (e) { $('#view-hari').innerHTML = '<div class="empty">Database gagal dimuat. Periksa koneksi lalu muat ulang halaman.</div>'; return; }
+  }
   const old = LS.get('dbv_seen', '');
   if (old && old !== DBV) toast(`Database diperbarui: ${BASE.length.toLocaleString('id-ID')} bahan`);
   LS.set('dbv_seen', DBV);

@@ -1,6 +1,6 @@
 /* Service worker: aplikasi tetap bisa dipakai tanpa internet.
    Strategi: utamakan jaringan (agar selalu dapat versi terbaru), pakai cache bila offline. */
-const CACHE = 'nutri-calc-v14';
+const CACHE = 'nutri-calc-v15';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png', 'data/foods.json', 'data/akg.json', 'data/version.json'];
 
 self.addEventListener('install', e => {
@@ -14,7 +14,18 @@ function timeout(ms, p) { return new Promise((res, rej) => { const t = setTimeou
 
 self.addEventListener('fetch', e => {
   const req = e.request;
-  if (req.method !== 'GET' || new URL(req.url).origin !== location.origin) return;
+  if (req.method !== 'GET') return;
+  const host = new URL(req.url).hostname;
+  if (host === 'fonts.googleapis.com' || host === 'fonts.gstatic.com') { // font: simpan, pakai dari cache
+    e.respondWith(caches.open(CACHE).then(async c => {
+      const hit = await c.match(req.url);
+      const net = fetch(req).then(r => { if (r.ok || r.type === 'opaque') c.put(req.url, r.clone()); return r; });
+      if (hit) { e.waitUntil(net.catch(() => {})); return hit; }
+      return net;
+    }));
+    return;
+  }
+  if (new URL(req.url).origin !== location.origin) return;
   const big = req.url.includes('usda.json');
   e.respondWith((async () => {
     const cache = await caches.open(CACHE);
@@ -22,6 +33,16 @@ self.addEventListener('fetch', e => {
     if (big) { // 4,5 MB: ambil sekali, lalu dari cache
       const hit = await cache.match(key);
       if (hit) return hit;
+    }
+    // Tampilan aplikasi (index.html, app.js, style.css, ikon): langsung dari cache supaya terbuka
+    // seketika, sambil mengambil versi terbaru di latar (dipakai saat aplikasi dibuka berikutnya).
+    const shell = !/\/data\//.test(key);
+    if (shell) {
+      const hit = await cache.match(key) || (req.mode === 'navigate' ? await cache.match(new URL('index.html', self.registration.scope).href) || await cache.match(new URL('./', self.registration.scope).href) : null);
+      if (hit) {
+        e.waitUntil(fetch(req, { cache: 'no-cache' }).then(r => { if (r.ok) return cache.put(key, r); }).catch(() => {}));
+        return hit;
+      }
     }
     // Database (foods.json ±900 KB) butuh waktu lebih lama di jaringan HP: beri waktu 30 detik.
     // Kalau tetap lewat batas waktu, unduhan diteruskan di latar dan tetap disimpan ke cache.
